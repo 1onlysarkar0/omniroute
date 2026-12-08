@@ -1,4 +1,4 @@
-name: Docker Standalone Image
+name: Docker Standalone Image & Compressed Bundle
 
 on:
   push:
@@ -22,12 +22,12 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: read
+  contents: write
   packages: write
 
 jobs:
   build-standalone:
-    name: Build & Push Standalone Docker Image
+    name: Build & Push Standalone Docker Image + Release Bundle
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -114,3 +114,53 @@ jobs:
           echo "Verifying ${IMAGE}"
           docker run --rm --pull always --platform linux/amd64 --entrypoint node -i \
             "$IMAGE" --input-type=module < scripts/ci/check-docker-node-runtime.mjs
+
+      - name: Package compressed standalone Linux x64 bundle
+        run: |
+          set -euo pipefail
+          IMAGE="${{ steps.meta.outputs.ghcr_image }}:${{ steps.meta.outputs.primary_tag }}"
+          CID=$(docker create --platform linux/amd64 "$IMAGE")
+          mkdir -p /tmp/standalone-app
+          docker cp "${CID}:/app/." /tmp/standalone-app/
+          docker rm -f "$CID" >/dev/null
+
+          # Strip non-linux-x64 native prebuilds/bindings (keep all linux-x64/musl-x64 + all features intact)
+          rm -rf \
+            /tmp/standalone-app/node_modules/@wreq-js/binding-android-* \
+            /tmp/standalone-app/node_modules/@wreq-js/binding-darwin-* \
+            /tmp/standalone-app/node_modules/@wreq-js/binding-win32-* \
+            /tmp/standalone-app/node_modules/@wreq-js/binding-linux-arm64-* \
+            /tmp/standalone-app/node_modules/better-sqlite3/deps \
+            /tmp/standalone-app/node_modules/better-sqlite3/prebuilds/darwin-* \
+            /tmp/standalone-app/node_modules/better-sqlite3/prebuilds/win32-* \
+            /tmp/standalone-app/node_modules/better-sqlite3/prebuilds/*-arm64.node \
+            /tmp/standalone-app/node_modules/@esbuild/darwin-* \
+            /tmp/standalone-app/node_modules/@esbuild/win32-* \
+            /tmp/standalone-app/node_modules/@esbuild/*-arm64 \
+            /tmp/standalone-app/node_modules/onnxruntime-node/bin/napi-v3/darwin \
+            /tmp/standalone-app/node_modules/onnxruntime-node/bin/napi-v3/win32 \
+            /tmp/standalone-app/node_modules/onnxruntime-node/bin/napi-v3/linux/arm64
+
+          echo "Uncompressed standalone size:"
+          du -sh /tmp/standalone-app
+          GZIP=-9 tar -czf /tmp/omniroute-standalone-linux-x64.tar.gz -C /tmp/standalone-app .
+          echo "Compressed bundle size:"
+          ls -lh /tmp/omniroute-standalone-linux-x64.tar.gz
+
+      - name: Publish compressed bundle to GitHub Release (standalone-latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ github.sha }}
+          PRIMARY_TAG: ${{ steps.meta.outputs.primary_tag }}
+        run: |
+          set -euo pipefail
+          NOTES="Automated standalone Linux x64 bundle from commit ${SHA:0:7} (tag: ${PRIMARY_TAG})."
+          if gh release view standalone-latest >/dev/null 2>&1; then
+            gh release edit standalone-latest --title "Standalone Latest (${SHA:0:7})" --notes "$NOTES"
+            gh release upload standalone-latest /tmp/omniroute-standalone-linux-x64.tar.gz --clobber
+          else
+            gh release create standalone-latest /tmp/omniroute-standalone-linux-x64.tar.gz \
+              --title "Standalone Latest (${SHA:0:7})" \
+              --notes "$NOTES" \
+              --target "$SHA"
+          fi
