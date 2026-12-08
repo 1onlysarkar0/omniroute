@@ -46,6 +46,7 @@ jobs:
           SHA: ${{ github.sha }}
           INPUT_TAG: ${{ inputs.tag }}
           DOCKERHUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_PASS: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           set -euo pipefail
           OWNER_LOWER=$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')
@@ -60,15 +61,18 @@ jobs:
             PRIMARY_TAG=$(printf '%s' "$REF_NAME" | sed 's/[^a-zA-Z0-9._-]/-/g')
           fi
 
+          HAS_DOCKERHUB="false"
           TAGS="${GHCR_IMAGE}:${PRIMARY_TAG},${GHCR_IMAGE}:sha-${SHORT_SHA},${GHCR_IMAGE}:latest"
-          if [ -n "${DOCKERHUB_USER:-}" ]; then
+          if [ -n "${DOCKERHUB_USER:-}" ] && [ -n "${DOCKERHUB_PASS:-}" ]; then
             DH_IMAGE="${DOCKERHUB_USER}/omniroute"
             TAGS="${TAGS},${DH_IMAGE}:${PRIMARY_TAG},${DH_IMAGE}:sha-${SHORT_SHA},${DH_IMAGE}:latest"
+            HAS_DOCKERHUB="true"
           fi
 
           echo "ghcr_image=${GHCR_IMAGE}" >> "$GITHUB_OUTPUT"
           echo "primary_tag=${PRIMARY_TAG}" >> "$GITHUB_OUTPUT"
           echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+          echo "has_dockerhub=${HAS_DOCKERHUB}" >> "$GITHUB_OUTPUT"
           echo "Building tags: ${TAGS}"
 
       - name: Set up Docker Buildx
@@ -82,7 +86,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Login to Docker Hub (if configured)
-        if: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
+        if: steps.meta.outputs.has_dockerhub == 'true'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
