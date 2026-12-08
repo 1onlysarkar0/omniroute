@@ -124,7 +124,11 @@ jobs:
           docker cp "${CID}:/app/." /tmp/standalone-app/
           docker rm -f "$CID" >/dev/null
 
-          # Strip non-linux-x64 native prebuilds/bindings (keep all linux-x64/musl-x64 + all features intact)
+          echo "Before pruning (top 25):"
+          du -sh /tmp/standalone-app /tmp/standalone-app/* /tmp/standalone-app/node_modules/* 2>/dev/null | sort -rh | head -n 25
+
+          # Strip non-linux-x64 native prebuilds + optional heavy ML/browser packages + source maps
+          # (keeps all core routing, OAuth, combos, SQLite, dashboard, and Docker image untouched)
           rm -rf \
             /tmp/standalone-app/node_modules/@wreq-js/binding-android-* \
             /tmp/standalone-app/node_modules/@wreq-js/binding-darwin-* \
@@ -137,13 +141,22 @@ jobs:
             /tmp/standalone-app/node_modules/@esbuild/darwin-* \
             /tmp/standalone-app/node_modules/@esbuild/win32-* \
             /tmp/standalone-app/node_modules/@esbuild/*-arm64 \
-            /tmp/standalone-app/node_modules/onnxruntime-node/bin/napi-v3/darwin \
-            /tmp/standalone-app/node_modules/onnxruntime-node/bin/napi-v3/win32 \
-            /tmp/standalone-app/node_modules/onnxruntime-node/bin/napi-v3/linux/arm64
+            /tmp/standalone-app/node_modules/onnxruntime-node \
+            /tmp/standalone-app/node_modules/onnxruntime-web \
+            /tmp/standalone-app/node_modules/@huggingface \
+            /tmp/standalone-app/node_modules/@atjsh \
+            /tmp/standalone-app/node_modules/js-tiktoken \
+            /tmp/standalone-app/node_modules/playwright \
+            /tmp/standalone-app/node_modules/playwright-core \
+            /tmp/standalone-app/node_modules/sql.js/dist/sql-asm*.js \
+            /tmp/standalone-app/node_modules/sql.js/dist/sql-wasm-debug* \
+            /tmp/standalone-app/docs
 
-          echo "Uncompressed standalone size:"
+          find /tmp/standalone-app/node_modules -type f \( -name "*.map" -o -name "*.d.ts" -o -name "*.d.mts" -o -name "*.d.cts" \) -delete 2>/dev/null || true
+
+          echo "Uncompressed standalone size (after pruning):"
           du -sh /tmp/standalone-app
-          GZIP=-9 tar -czf /tmp/omniroute-standalone-linux-x64.tar.gz -C /tmp/standalone-app .
+          tar -czf /tmp/omniroute-standalone-linux-x64.tar.gz -C /tmp/standalone-app .
           echo "Compressed bundle size:"
           ls -lh /tmp/omniroute-standalone-linux-x64.tar.gz
 
