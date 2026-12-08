@@ -1043,9 +1043,11 @@ export async function registerNodejs(): Promise<void> {
   await import("@/lib/webhookDispatcher").catch(() =>
     console.warn("[STARTUP] Webhook dispatcher failed to load")
   );
-  await import("@/lib/webhooks/webhookQueue")
-    .then(({ startWebhookDeliveryWorker }) => startWebhookDeliveryWorker())
-    .catch(() => console.warn("[STARTUP] Webhook delivery worker failed to start"));
+  if (!lowMemory) {
+    await import("@/lib/webhooks/webhookQueue")
+      .then(({ startWebhookDeliveryWorker }) => startWebhookDeliveryWorker())
+      .catch(() => console.warn("[STARTUP] Webhook delivery worker failed to start"));
+  }
 
   markServerReady();
 }

@@ -219,6 +219,9 @@ const nextConfig = {
     webpackMemoryOptimizations: true,
     // Run webpack in a separate Node worker, lowering main-process memory.
     webpackBuildWorker: true,
+    // Do not eagerly require() all ~250 route/page bundles at boot; load each route on demand
+    // so small containers (e.g. 512 MB) avoid a massive ~250 MB RSS spike right after startup.
+    preloadEntriesOnStart: false,
     // Next.js proxy (middleware) has a default 10MB body clone limit. File
     // uploads (OpenAI-compatible /v1/files) routinely exceed this. Match the
     // 512 MB server-side cap; tune via env if needed.
