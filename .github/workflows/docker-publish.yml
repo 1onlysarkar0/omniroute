@@ -1,0 +1,112 @@
+name: Docker Standalone Image
+
+on:
+  push:
+    branches:
+      - main
+      - "release/v*"
+    tags:
+      - "v*"
+    paths-ignore:
+      - "docs/**"
+      - "*.md"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional image tag (defaults to branch/tag name + latest)"
+        required: false
+        type: string
+
+concurrency:
+  group: docker-standalone-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-standalone:
+    name: Build & Push Standalone Docker Image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Resolve image names and tags
+        id: meta
+        env:
+          OWNER: ${{ github.repository_owner }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          SHA: ${{ github.sha }}
+          INPUT_TAG: ${{ inputs.tag }}
+          DOCKERHUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          set -euo pipefail
+          OWNER_LOWER=$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')
+          GHCR_IMAGE="ghcr.io/${OWNER_LOWER}/omniroute"
+          SHORT_SHA="${SHA:0:7}"
+
+          if [ -n "$INPUT_TAG" ]; then
+            PRIMARY_TAG="$INPUT_TAG"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            PRIMARY_TAG="${REF_NAME#v}"
+          else
+            PRIMARY_TAG=$(printf '%s' "$REF_NAME" | sed 's/[^a-zA-Z0-9._-]/-/g')
+          fi
+
+          TAGS="${GHCR_IMAGE}:${PRIMARY_TAG},${GHCR_IMAGE}:sha-${SHORT_SHA},${GHCR_IMAGE}:latest"
+          if [ -n "${DOCKERHUB_USER:-}" ]; then
+            DH_IMAGE="${DOCKERHUB_USER}/omniroute"
+            TAGS="${TAGS},${DH_IMAGE}:${PRIMARY_TAG},${DH_IMAGE}:sha-${SHORT_SHA},${DH_IMAGE}:latest"
+          fi
+
+          echo "ghcr_image=${GHCR_IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "primary_tag=${PRIMARY_TAG}" >> "$GITHUB_OUTPUT"
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+          echo "Building tags: ${TAGS}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Login to Docker Hub (if configured)
+        if: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push standalone image (runner-base)
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          target: runner-base
+          platforms: linux/amd64
+          build-args: |
+            OMNIROUTE_USE_TURBOPACK=0
+            OMNIROUTE_BUILD_MEMORY_MB=12288
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha,scope=docker-standalone-amd64
+          cache-to: type=gha,scope=docker-standalone-amd64,mode=max,ignore-error=true
+
+      - name: Verify standalone runtime
+        run: |
+          set -euo pipefail
+          IMAGE="${{ steps.meta.outputs.ghcr_image }}:${{ steps.meta.outputs.primary_tag }}"
+          echo "Verifying ${IMAGE}"
+          docker run --rm --pull always --platform linux/amd64 --entrypoint node -i \
+            "$IMAGE" --input-type=module < scripts/ci/check-docker-node-runtime.mjs
