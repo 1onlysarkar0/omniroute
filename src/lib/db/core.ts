@@ -61,6 +61,7 @@ import {
   logCheckpointOutcome,
 } from "./walMaintenance";
 import { isNativeSqliteLoadError, isSqliteDriverUnavailableError } from "./sqliteLoadError";
+import { isLowMemoryMode, LOW_MEMORY_SQLITE_CACHE_KB } from "../env/lowMemory";
 // Re-exported so existing call sites that pull these helpers off the core module keep working.
 export { toSnakeCase, toCamelCase, objToSnake, rowToCamel, cleanNulls } from "./caseMapping";
 export { isNativeSqliteLoadError, isSqliteDriverUnavailableError };
@@ -1339,8 +1340,11 @@ export function getDbInstance(): SqliteDatabase {
     }
     db.pragma("journal_mode = WAL");
     db.pragma("synchronous = NORMAL");
-    db.pragma(`cache_size = -${DEFAULT_DATABASE_SETTINGS.optimization.cacheSize}`);
-    db.pragma("temp_store = MEMORY");
+    const initialCacheSizeKb = isLowMemoryMode()
+      ? Math.min(DEFAULT_DATABASE_SETTINGS.optimization.cacheSize, LOW_MEMORY_SQLITE_CACHE_KB)
+      : DEFAULT_DATABASE_SETTINGS.optimization.cacheSize;
+    db.pragma(`cache_size = -${initialCacheSizeKb}`);
+    db.pragma(isLowMemoryMode() ? "temp_store = FILE" : "temp_store = MEMORY");
     // Tables first, then the legacy-column healers, and only then the indexes: an upgraded
     // database can already own call_logs/usage_history/provider_connections with an older
     // column set, where the CREATE TABLE is a no-op but the indexes still reference columns

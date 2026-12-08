@@ -6,7 +6,8 @@ import {
   resolveRuntimePorts,
   withRuntimePortEnv,
   resolveMaxOldSpaceMb,
-  calibrateHeapFallbackMb,
+  readContainerMemoryLimitBytes,
+  resolveContainerAwareHeapFallbackMb,
   warnConflictingHeapLimits,
   buildStandaloneNodeOptions,
   spawnWithForwardedSignals,
@@ -22,10 +23,21 @@ const childEnv = withRuntimePortEnv(env, runtimePorts);
 // When it is set, we append --max-old-space-size last (V8 last-flag wins).
 // When it is unset and NODE_OPTIONS already pins the heap, keep NODE_OPTIONS
 // (#5238). Warn when both are set and the numbers disagree.
+const containerLimitBytes = readContainerMemoryLimitBytes(totalmem());
 const maxOldSpaceMb = resolveMaxOldSpaceMb(
   childEnv.OMNIROUTE_MEMORY_MB,
-  calibrateHeapFallbackMb(totalmem())
+  resolveContainerAwareHeapFallbackMb(totalmem(), containerLimitBytes)
 );
+if (
+  childEnv.OMNIROUTE_LOW_MEMORY === undefined &&
+  containerLimitBytes !== null &&
+  containerLimitBytes <= 768 * 1024 * 1024
+) {
+  childEnv.OMNIROUTE_LOW_MEMORY = "true";
+  console.log(
+    `[omniroute] Constrained container detected (${Math.round(containerLimitBytes / (1024 * 1024))} MB); enabling OMNIROUTE_LOW_MEMORY=true with ${maxOldSpaceMb} MB V8 heap.`
+  );
+}
 warnConflictingHeapLimits(childEnv, maxOldSpaceMb);
 childEnv.NODE_OPTIONS = buildStandaloneNodeOptions(childEnv, maxOldSpaceMb);
 

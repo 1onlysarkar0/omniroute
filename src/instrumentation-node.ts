@@ -8,6 +8,7 @@
 
 import { markServerReady, markServerStarting } from "@/lib/serverLifecycle";
 import { isBackgroundServicesDisabled } from "@/lib/env/backgroundServices";
+import { isLowMemoryMode } from "@/lib/env/lowMemory";
 import { normalizeBootError } from "@/lib/instrumentationBootError";
 import { isHeadless, skipInHeadless } from "@/lib/system/headless";
 
@@ -661,49 +662,70 @@ export async function registerNodejs(): Promise<void> {
   }
   await warmAdaptiveVirtualLanesIntoRuntime();
 
-  const [
-    { initGracefulShutdown },
-    { initApiBridgeServer },
-    { startBackgroundRefresh },
-    { ensureCloudSyncInitialized },
-    { startProviderLimitsSyncScheduler },
-    { getSettings },
-    { applyRuntimeSettings },
-    { startRuntimeConfigHotReload },
-    { startSpendBatchWriter },
-    { startCleanupScheduler },
-    { registerDefaultGuardrails },
-    { ensurePersistentManagementPasswordHash },
-    { skillExecutor },
-    { registerBuiltinSkills },
-  ] = await Promise.all([
-    import("@/lib/gracefulShutdown"),
-    import("@/lib/apiBridgeServer"),
-    import("@/domain/quotaCache"),
-    import("@/lib/initCloudSync"),
-    import("@/shared/services/providerLimitsSyncScheduler"),
-    import("@/lib/db/settings"),
-    import("@/lib/config/runtimeSettings"),
-    import("@/lib/config/hotReload"),
-    import("@/lib/spend/batchWriter"),
-    import("@/lib/db/cleanup"),
-    import("@/lib/guardrails"),
-    import("@/lib/auth/managementPassword"),
-    import("@/lib/skills/executor"),
-    import("@/lib/skills/builtins"),
-  ]);
+  const lowMemory = isLowMemoryMode();
+  const skipBackgroundWork = isBackgroundServicesDisabled() || lowMemory;
+  if (lowMemory) {
+    console.log(
+      "[STARTUP] Low-memory mode active — skipping background services, API bridge, hot-reload watcher, and boot catalog warmup"
+    );
+  }
 
-  // Proxy health scheduler (auto-removes dead proxies on interval)
-  await import("@/lib/proxyHealth/scheduler");
+  let initGracefulShutdown!: typeof import("@/lib/gracefulShutdown").initGracefulShutdown;
+  let getSettings!: typeof import("@/lib/db/settings").getSettings;
+  let applyRuntimeSettings!: typeof import("@/lib/config/runtimeSettings").applyRuntimeSettings;
+  let startSpendBatchWriter!: typeof import("@/lib/spend/batchWriter").startSpendBatchWriter;
+  let registerDefaultGuardrails!: typeof import("@/lib/guardrails").registerDefaultGuardrails;
+  let ensurePersistentManagementPasswordHash!: typeof import("@/lib/auth/managementPassword").ensurePersistentManagementPasswordHash;
+  let skillExecutor!: typeof import("@/lib/skills/executor").skillExecutor;
+  let registerBuiltinSkills!: typeof import("@/lib/skills/builtins").registerBuiltinSkills;
 
-  // Free-proxy auto-sync scheduler (re-fetches free-proxy sources on interval, #7079).
-  // Optional: skipped in headless mode (src/lib/system/headless.ts).
-  if (!skipInHeadless("free-proxy-sync")) {
-    await import("@/lib/freeProxyProviders/scheduler");
+  if (lowMemory) {
+    ({ initGracefulShutdown } = await import("@/lib/gracefulShutdown"));
+    ({ getSettings } = await import("@/lib/db/settings"));
+    ({ applyRuntimeSettings } = await import("@/lib/config/runtimeSettings"));
+    ({ startSpendBatchWriter } = await import("@/lib/spend/batchWriter"));
+    ({ ensurePersistentManagementPasswordHash } = await import("@/lib/auth/managementPassword"));
+    ({ registerDefaultGuardrails } = await import("@/lib/guardrails"));
+    ({ skillExecutor } = await import("@/lib/skills/executor"));
+    ({ registerBuiltinSkills } = await import("@/lib/skills/builtins"));
+  } else {
+    [
+      { initGracefulShutdown },
+      { getSettings },
+      { applyRuntimeSettings },
+      { startSpendBatchWriter },
+      { registerDefaultGuardrails },
+      { ensurePersistentManagementPasswordHash },
+      { skillExecutor },
+      { registerBuiltinSkills },
+    ] = await Promise.all([
+      import("@/lib/gracefulShutdown"),
+      import("@/lib/db/settings"),
+      import("@/lib/config/runtimeSettings"),
+      import("@/lib/spend/batchWriter"),
+      import("@/lib/guardrails"),
+      import("@/lib/auth/managementPassword"),
+      import("@/lib/skills/executor"),
+      import("@/lib/skills/builtins"),
+    ]);
+  }
+
+  if (!skipBackgroundWork) {
+    // Proxy health scheduler (auto-removes dead proxies on interval)
+    await import("@/lib/proxyHealth/scheduler");
+
+    // Free-proxy auto-sync scheduler (re-fetches free-proxy sources on interval, #7079).
+    // Optional: skipped in headless mode (src/lib/system/headless.ts).
+    if (!skipInHeadless("free-proxy-sync")) {
+      await import("@/lib/freeProxyProviders/scheduler");
+    }
   }
 
   initGracefulShutdown();
-  initApiBridgeServer();
+  if (!lowMemory) {
+    const { initApiBridgeServer } = await import("@/lib/apiBridgeServer");
+    initApiBridgeServer();
+  }
   startSpendBatchWriter();
   registerDefaultGuardrails();
   registerBuiltinSkills(skillExecutor);
@@ -715,7 +737,16 @@ export async function registerNodejs(): Promise<void> {
   const { registerClaudeSessionResetPolicy } = await import("@/lib/usage/claudeSessionResetPolicy");
   registerClaudeSessionResetPolicy();
   console.log("[STARTUP] Claude session-reset policy gate registered");
-  if (!isBackgroundServicesDisabled()) {
+  if (!skipBackgroundWork) {
+    const [
+      { startBackgroundRefresh },
+      { ensureCloudSyncInitialized },
+      { startProviderLimitsSyncScheduler },
+    ] = await Promise.all([
+      import("@/domain/quotaCache"),
+      import("@/lib/initCloudSync"),
+      import("@/shared/services/providerLimitsSyncScheduler"),
+    ]);
     startBackgroundRefresh();
     console.log("[STARTUP] Quota cache background refresh started");
     startProviderLimitsSyncScheduler();
@@ -845,7 +876,10 @@ export async function registerNodejs(): Promise<void> {
       }
     }
 
-    startRuntimeConfigHotReload();
+    if (!lowMemory) {
+      const { startRuntimeConfigHotReload } = await import("@/lib/config/hotReload");
+      startRuntimeConfigHotReload();
+    }
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     console.warn("[STARTUP] Could not restore runtime settings:", msg);
@@ -866,17 +900,21 @@ export async function registerNodejs(): Promise<void> {
   // OMNIROUTE_DISABLE_CREDENTIAL_HEALTH_CHECK and its cadence is tunable via
   // CREDENTIAL_HEALTH_CHECK_INTERVAL. NOTE: this MUST live here (the real Next.js
   // instrumentation startup), NOT in the unused src/server-init.ts.
-  try {
-    const { initCredentialHealthCheck } = await import("@/lib/credentialHealth/scheduler");
-    const started = initCredentialHealthCheck();
-    console.log(
-      started
-        ? "[STARTUP] Credential health scheduler started"
-        : "[STARTUP] Credential health scheduler disabled"
-    );
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.warn("[STARTUP] Could not start credential health scheduler:", msg);
+  if (!lowMemory) {
+    try {
+      const { initCredentialHealthCheck } = await import("@/lib/credentialHealth/scheduler");
+      const started = initCredentialHealthCheck();
+      console.log(
+        started
+          ? "[STARTUP] Credential health scheduler started"
+          : "[STARTUP] Credential health scheduler disabled"
+      );
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn("[STARTUP] Could not start credential health scheduler:", msg);
+    }
+  } else {
+    console.log("[STARTUP] Credential health scheduler skipped (low-memory mode)");
   }
 
   try {
@@ -884,23 +922,25 @@ export async function registerNodejs(): Promise<void> {
     initAuditLog();
     console.log("[COMPLIANCE] Audit log table initialized");
 
-    const cleanup = await cleanupExpiredLogs();
-    if (
-      cleanup.deletedUsage ||
-      cleanup.deletedCallLogs ||
-      cleanup.deletedProxyLogs ||
-      cleanup.deletedRequestDetailLogs ||
-      cleanup.deletedAuditLogs ||
-      cleanup.deletedMcpAuditLogs
-    ) {
-      console.log("[COMPLIANCE] Expired log cleanup:", cleanup);
+    if (!lowMemory) {
+      const cleanup = await cleanupExpiredLogs();
+      if (
+        cleanup.deletedUsage ||
+        cleanup.deletedCallLogs ||
+        cleanup.deletedProxyLogs ||
+        cleanup.deletedRequestDetailLogs ||
+        cleanup.deletedAuditLogs ||
+        cleanup.deletedMcpAuditLogs
+      ) {
+        console.log("[COMPLIANCE] Expired log cleanup:", cleanup);
+      }
     }
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     console.warn("[COMPLIANCE] Could not initialize audit log:", msg);
   }
 
-  if (!isBackgroundServicesDisabled()) {
+  if (!skipBackgroundWork) {
     // Storage-configured scheduled VACUUM (#4437): registers the timer from
     // Settings > System & Storage and persists lastVacuumAt for the UI.
     try {
@@ -917,6 +957,7 @@ export async function registerNodejs(): Promise<void> {
     // wired into the unused src/server-init.ts, so telemetry tables grew unboundedly
     // even with retention.autoCleanupEnabled=true. Idempotent (guarded internally).
     try {
+      const { startCleanupScheduler } = await import("@/lib/db/cleanup");
       startCleanupScheduler();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -926,7 +967,7 @@ export async function registerNodejs(): Promise<void> {
     console.log("[STARTUP] Background schedulers disabled (vacuum, cleanup)");
   }
 
-  if (!isBackgroundServicesDisabled()) {
+  if (!skipBackgroundWork) {
     // Warm the catalog base shared by API keys and the OpenRouter disk cache.
     // Fire-and-forget, non-fatal.
     void warmModelCatalogCache();

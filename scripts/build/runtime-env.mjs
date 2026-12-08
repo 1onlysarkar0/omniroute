@@ -1,4 +1,6 @@
+import { readFileSync } from "node:fs";
 import { spawn } from "node:child_process";
+import { totalmem } from "node:os";
 
 export function parsePort(value, fallback) {
   const parsed = Number.parseInt(String(value), 10);
@@ -34,6 +36,60 @@ export function calibrateHeapFallbackMb(totalmemBytes) {
   if (!Number.isFinite(totalMb) || totalMb <= 0) return 512;
   const target = Math.floor(totalMb * 0.35);
   return Math.min(4096, Math.max(512, target));
+}
+
+const LOW_MEMORY_CONTAINER_THRESHOLD_BYTES = 768 * 1024 * 1024;
+
+/**
+ * Read the Linux cgroup memory limit in bytes (v2 `memory.max`, v1 `memory.limit_in_bytes`).
+ * Returns `null` when unlimited, outside a Linux container, or larger than host RAM.
+ */
+export function readContainerMemoryLimitBytes(hostTotalBytes = totalmem(), readFn = readFileSync) {
+  for (const cgroupPath of [
+    "/sys/fs/cgroup/memory.max",
+    "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+  ]) {
+    try {
+      const raw = String(readFn(cgroupPath, "utf8")).trim();
+      if (!raw || raw === "max") continue;
+      const parsed = Number(raw);
+      if (
+        Number.isFinite(parsed) &&
+        parsed >= 64 * 1024 * 1024 &&
+        parsed < hostTotalBytes &&
+        parsed < 1024 * 1024 * 1024 * 1024
+      ) {
+        return parsed;
+      }
+    } catch {
+      // Cgroup limit unavailable outside Linux containers.
+    }
+  }
+  return null;
+}
+
+/**
+ * Container-aware default V8 heap ceiling (MB). On constrained containers
+ * (<= 768 MiB cgroup limit), calibrate from the container limit (~62%, clamped
+ * to [288, 512]) rather than host physical RAM so V8 collects before hitting
+ * the cgroup OOM ceiling while keeping enough headroom to boot.
+ */
+export function resolveContainerAwareHeapFallbackMb(
+  totalmemBytes,
+  containerLimitBytes = readContainerMemoryLimitBytes(totalmemBytes)
+) {
+  if (
+    Number.isFinite(containerLimitBytes) &&
+    containerLimitBytes > 0 &&
+    containerLimitBytes <= LOW_MEMORY_CONTAINER_THRESHOLD_BYTES
+  ) {
+    const containerMb = containerLimitBytes / (1024 * 1024);
+    return Math.min(512, Math.max(288, Math.floor(containerMb * 0.62)));
+  }
+  if (Number.isFinite(containerLimitBytes) && containerLimitBytes > 0) {
+    return calibrateHeapFallbackMb(containerLimitBytes);
+  }
+  return calibrateHeapFallbackMb(totalmemBytes);
 }
 
 const MAX_OLD_SPACE_FLAG = "--max-old-space-size";

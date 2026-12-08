@@ -81,6 +81,7 @@ import {
   type CatalogEnrichmentSnapshot,
 } from "@/lib/modelMetadataRegistry";
 import { createModelCapabilityResolutionSnapshot } from "@/lib/modelCapabilityResolutionSnapshot";
+import { isLowMemoryMode } from "@/lib/env/lowMemory";
 import {
   getModelsDevPricing,
   getSyncedCapability,
@@ -1155,6 +1156,12 @@ async function prepareCatalogBuild(
       if (!preparedAutoInputs) {
         preparedAutoInputs = await prepareBuiltinAutoComboInputs(capabilityResolutionSnapshot);
         await yieldCatalogBuildTurn();
+      }
+      if (
+        preparedAutoInputs.regularCandidates.length === 0 &&
+        preparedAutoInputs.familyCandidates.length === 0
+      ) {
+        break;
       }
       const virtualCombo = await materializeAdvertisedAutoCombo(autoId, suffix, preparedAutoInputs);
       if (virtualCombo.models.length === 0) continue; // zero live candidates — can't dispatch
@@ -2562,11 +2569,15 @@ function getSharedCatalogBase(
   const promise = buildUnifiedModelsCatalogBase(prefix, settings, revealHidden)
     .then((base) => {
       if (generation === getModelCatalogCacheVersion()) {
-        if (catalogBaseCache.size >= CATALOG_BASE_CACHE_MAX_ENTRIES) {
+        const lowMemory = isLowMemoryMode();
+        const maxCacheEntries = lowMemory ? 1 : CATALOG_BASE_CACHE_MAX_ENTRIES;
+        const ttlMs = lowMemory ? Math.min(getCatalogCacheTtlMs(), 15_000) : getCatalogCacheTtlMs();
+        while (catalogBaseCache.size >= maxCacheEntries) {
           const oldest = catalogBaseCache.keys().next().value;
           if (oldest !== undefined) catalogBaseCache.delete(oldest);
+          else break;
         }
-        catalogBaseCache.set(cacheKey, { base, expiresAt: Date.now() + getCatalogCacheTtlMs() });
+        catalogBaseCache.set(cacheKey, { base, expiresAt: Date.now() + ttlMs });
       }
       return base;
     })

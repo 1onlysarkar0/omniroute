@@ -16,6 +16,7 @@ import { getAllCustomModels, getAllSyncedAvailableModels } from "@/lib/db/models
 import { nodeTypeFromId } from "@/lib/db/providerNodeSelect";
 import { isLocalProviderNodeHost } from "@/shared/network/localNodeHosts";
 import { isAutomatedTestProcess } from "@/shared/utils/testProcess";
+import { isLowMemoryMode } from "@/lib/env/lowMemory";
 
 // ── Types ────────────────────────────────────────────────────────────────
 
@@ -88,8 +89,13 @@ function isEnvFlagEnabled(name: string): boolean {
 }
 
 function isLocalHealthCheckDisabled(): boolean {
+  const explicit = process.env.OMNIROUTE_DISABLE_LOCAL_HEALTHCHECK;
+  if (explicit && explicit.trim().toLowerCase() === "false") {
+    return isBuildProcess() || isAutomatedTestProcess();
+  }
   return (
     isEnvFlagEnabled("OMNIROUTE_DISABLE_LOCAL_HEALTHCHECK") ||
+    isLowMemoryMode() ||
     isBuildProcess() ||
     isAutomatedTestProcess()
   );

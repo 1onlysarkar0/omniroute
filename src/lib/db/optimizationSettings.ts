@@ -1,4 +1,5 @@
 import { DEFAULT_DATABASE_SETTINGS, type DatabaseSettings } from "@/types/databaseSettings";
+import { isLowMemoryMode, LOW_MEMORY_SQLITE_CACHE_KB } from "../env/lowMemory";
 
 import type { SqliteAdapter } from "./adapters/types";
 
@@ -249,9 +250,13 @@ export function applyDatabaseOptimizationSettingsForDb(
   options: { applyPersistent: boolean }
 ): void {
   if (options.applyPersistent) applyPersistentOptimizationPragmas(db, settings);
+  const requestedCacheSize = normalizeStoredCacheSizeKb(
+    settings.cacheSize,
+    DEFAULT_DATABASE_SETTINGS.optimization.cacheSize
+  );
   setCacheSizeForDb(
     db,
-    normalizeStoredCacheSizeKb(settings.cacheSize, DEFAULT_DATABASE_SETTINGS.optimization.cacheSize)
+    isLowMemoryMode() ? Math.min(requestedCacheSize, LOW_MEMORY_SQLITE_CACHE_KB) : requestedCacheSize
   );
 }
 

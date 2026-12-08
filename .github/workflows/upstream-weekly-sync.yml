@@ -1,0 +1,125 @@
+name: Weekly Upstream Release Sync
+
+on:
+  schedule:
+    # Run once every Sunday at 03:00 UTC (08:30 IST)
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      force_tag:
+        description: "Optional upstream tag override (e.g. v3.8.57)"
+        required: false
+        type: string
+
+concurrency:
+  group: upstream-weekly-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: write
+  issues: write
+
+jobs:
+  sync-upstream:
+    name: Sync Weekly Release from Upstream OmniRoute
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check latest upstream release
+        id: upstream
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE_TAG: ${{ inputs.force_tag }}
+        run: |
+          set -euo pipefail
+          UPSTREAM_REPO=$(node -e 'console.log(JSON.parse(require("fs").readFileSync("config/upstream-release.json","utf8")).upstreamRepo)')
+          SYNCED_TAG=$(node -e 'console.log(JSON.parse(require("fs").readFileSync("config/upstream-release.json","utf8")).syncedTag)')
+
+          if [ -n "${FORCE_TAG:-}" ]; then
+            LATEST_TAG="$FORCE_TAG"
+          else
+            LATEST_TAG=$(curl -fsSL "https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); if(!d.tag_name) process.exit(1); console.log(d.tag_name);')
+          fi
+
+          echo "Upstream repo: ${UPSTREAM_REPO}"
+          echo "Current synced tag: ${SYNCED_TAG}"
+          echo "Latest upstream tag: ${LATEST_TAG}"
+
+          echo "upstream_repo=${UPSTREAM_REPO}" >> "$GITHUB_OUTPUT"
+          echo "synced_tag=${SYNCED_TAG}" >> "$GITHUB_OUTPUT"
+          echo "latest_tag=${LATEST_TAG}" >> "$GITHUB_OUTPUT"
+
+          if [ "$LATEST_TAG" = "$SYNCED_TAG" ]; then
+            echo "needs_sync=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "needs_sync=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Apply upstream release diff onto main
+        if: steps.upstream.outputs.needs_sync == 'true'
+        id: apply
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_REPO: ${{ steps.upstream.outputs.upstream_repo }}
+          SYNCED_TAG: ${{ steps.upstream.outputs.synced_tag }}
+          LATEST_TAG: ${{ steps.upstream.outputs.latest_tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "${{ github.repository_owner }}"
+          git config user.email "${{ github.repository_owner }}@users.noreply.github.com"
+
+          git fetch --depth=1 "https://github.com/${UPSTREAM_REPO}.git" \
+            "refs/tags/${SYNCED_TAG}:refs/tags/upstream-prev" \
+            "refs/tags/${LATEST_TAG}:refs/tags/upstream-next"
+
+          git diff --binary refs/tags/upstream-prev refs/tags/upstream-next \
+            -- . ':!.github/workflows/**' ':!config/upstream-release.json' > /tmp/upstream.patch
+
+          if [ ! -s /tmp/upstream.patch ]; then
+            echo "Patch is empty; recording ${LATEST_TAG} only."
+          elif ! git apply --3way /tmp/upstream.patch; then
+            echo "Conflict applying ${SYNCED_TAG}..${LATEST_TAG}; keeping main untouched and opening notice issue."
+            git reset --hard HEAD
+            git clean -fd
+            gh issue create \
+              --title "Weekly upstream sync conflict: ${SYNCED_TAG} -> ${LATEST_TAG}" \
+              --body "Automatic weekly patch from \`${UPSTREAM_REPO}\` (\`${SYNCED_TAG}\` -> \`${LATEST_TAG}\`) had a merge conflict against fork customizations. \`main\` was left untouched. Re-run after manual merge." || true
+            echo "synced=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          node -e '
+            const fs = require("fs");
+            const file = "config/upstream-release.json";
+            const data = JSON.parse(fs.readFileSync(file, "utf8"));
+            data.syncedTag = process.env.LATEST_TAG;
+            fs.writeFileSync(file, JSON.stringify(data, null, 2) + "\n");
+          '
+
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No staged changes after applying patch."
+            echo "synced=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git commit -m "chore(sync): merge upstream OmniRoute ${LATEST_TAG}"
+          git push origin main
+          echo "synced=true" >> "$GITHUB_OUTPUT"
+
+      - name: Trigger weekly standalone Docker & bundle build
+        if: steps.upstream.outputs.needs_sync == 'true' && steps.apply.outputs.synced == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LATEST_TAG: ${{ steps.upstream.outputs.latest_tag }}
+        run: |
+          set -euo pipefail
+          TAG_VALUE="${LATEST_TAG#v}"
+          gh workflow run docker-publish.yml --ref main -f "tag=${TAG_VALUE}"
+          echo "Triggered docker-publish.yml for tag ${TAG_VALUE}"
